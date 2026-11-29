@@ -357,6 +357,9 @@ function createServer(options = {}) {
     const attachmentPrompt = attachments.length
       ? `\n\nAttached files (read text files and use image viewing tools for images when relevant):\n${attachments.map(file => `${file.name} (${file.type}): ${file.path}`).join('\n')}`
       : '';
+    // A CLI that exits before reading its prompt (not logged in, bad flag)
+    // closes stdin; the close handler reports its exit code and stderr.
+    child.stdin.on('error', () => {});
     child.stdin.end(input.prompt + attachmentPrompt);
 
     let stdout = '';

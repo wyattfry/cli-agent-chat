@@ -416,3 +416,37 @@ process.stdin.on('end', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Given a CLI that exits without reading its prompt, when a prompt runs, then the error is reported and the server keeps running', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-web-exit-'));
+  const bin = path.join(dir, 'fake-cli');
+  fs.writeFileSync(bin, `#!/bin/sh
+exec 0<&-
+echo "Not logged in" >&2
+exit 1
+`);
+  fs.chmodSync(bin, 0o755);
+  const server = createServer({ codexBin: bin, claudeBin: bin, sessionsDir: path.join(dir, 'sessions') });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const { token } = await (await fetch(url + '/api/config')).json();
+    // The longest prompt the server accepts, to make the write outlast the CLI.
+    const prompt = 'x'.repeat(32000);
+    for (const provider of ['codex', 'claude']) {
+      const response = await fetch(url + '/api/run', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-UI-Token': token },
+        body: JSON.stringify({ provider, cwd: project, prompt })
+      });
+      assert.equal(response.status, 200);
+      const events = (await response.text()).trim().split('\n').map(JSON.parse);
+      assert.deepEqual(events.filter(event => event.type === 'error').map(event => event.message), ['Not logged in'], provider);
+      assert.equal(events.at(-1).type, 'done');
+      assert.equal(events.at(-1).code, 1);
+    }
+    assert.equal((await fetch(url + '/api/config')).status, 200);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
