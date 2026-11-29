@@ -33,6 +33,16 @@ variable "open_in" {
   }
 }
 
+variable "node_wait_seconds" {
+  type        = number
+  default     = 600
+  description = "How long the startup script waits for node and npm to appear on PATH, for templates that install Node.js in another startup script."
+  validation {
+    condition     = var.node_wait_seconds >= 0 && floor(var.node_wait_seconds) == var.node_wait_seconds
+    error_message = "Use a whole number of seconds, 0 or more."
+  }
+}
+
 data "coder_workspace" "me" {}
 
 resource "coder_script" "chat" {
@@ -43,6 +53,7 @@ resource "coder_script" "chat" {
   start_blocks_login = false
   script = templatefile("${path.module}/coder/run.sh", {
     PORT                = var.port
+    NODE_WAIT_SECONDS   = var.node_wait_seconds
     SERVER_JS_BASE64    = filebase64("${path.module}/server.js")
     INDEX_HTML_BASE64   = filebase64("${path.module}/index.html")
     MCP_JS_BASE64       = filebase64("${path.module}/mcp-ask-user.js")

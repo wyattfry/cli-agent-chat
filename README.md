@@ -50,7 +50,10 @@ caches a remote module by saving only that module's directory. A module in
 The app opens in a new popup window without navigation controls, using
 `open_in = "slim-window"`, like Coder's Terminal app. Set `open_in = "tab"` on
 the module to open a regular tab. Only the workspace owner can access the app.
-The default port is `38182`; set `port` on the module to change it. The slug is
+The default port is `38182`; set `port` on the module to change it.
+The startup script adds `~/.local/bin` to `PATH` and waits up to 10 minutes
+for `node` and `npm`, so another startup script can install them; set
+`node_wait_seconds` to change the wait. The slug is
 `agent-chat`, so it must be unique within the workspace.
 
 The startup script installs the app under `$HOME/.local/share/cli-agent-chat`,

@@ -2,8 +2,17 @@
 set -euo pipefail
 umask 077
 
+# Startup scripts don't read shell rc files, and other startup scripts may
+# still be installing Node.js, so look in ~/.local/bin and wait for it.
+export PATH="$HOME/.local/bin:$PATH"
+for _ in $(seq 1 ${NODE_WAIT_SECONDS}); do
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-  echo "Node.js and npm are required for CLI Agent Chat." >&2
+  echo "Node.js and npm are required for CLI Agent Chat (waited ${NODE_WAIT_SECONDS}s)." >&2
   exit 1
 fi
 
