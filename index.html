@@ -31,6 +31,17 @@
     header { padding: 18px 22px; border-bottom: 1px solid #343b49; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
     h1 { font-size: 18px; margin: 0 auto 0 0; letter-spacing: -.02em; }
     #model { width: 185px; }
+    .context { display: flex; align-items: center; gap: 8px; padding: 10px 22px; border-bottom: 1px solid #343b49; flex-wrap: wrap; }
+    #cwd { flex: 1; min-width: 140px; }
+    #context-help { width: 100%; color: #aab3c2; font-size: 12px; }
+    dialog { width: min(560px, 95vw); max-height: 80vh; overflow: auto; background: #191e27; color: #e8eaf0; border: 1px solid #424b59; border-radius: 12px; }
+    dialog::backdrop { background: #0009; }
+    .directory-actions { display: flex; gap: 8px; margin: 10px 0; }
+    #directory-path { width: 100%; }
+    #directories { display: grid; gap: 6px; margin: 12px 0; }
+    #directories button { text-align: left; }
+    .conversation .delete, .conversation .stop-run { flex: none; padding: 6px; font-size: 12px; color: #aab3c2; }
+    .conversation .repo { display: block; font-size: 12px; color: #aab3c2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     select, input, textarea, button { font: inherit; }
     select, input, textarea { background: #101318; border: 1px solid #424b59; border-radius: 9px; color: #e8eaf0; padding: 9px 11px; outline: none; }
     select:focus, input:focus, textarea:focus { border-color: #8ca8ff; }
@@ -91,6 +102,7 @@
       <input id="model" list="model-options" aria-label="Model" placeholder="Default model" autocomplete="off" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9._:/@-]*" title="Use a model ID such as sonnet or gpt-6.1-sol"><datalist id="model-options"></datalist>
       <button id="new" class="secondary" type="button">New chat</button>
     </header>
+    <div class="context"><label for="cwd">Repository / directory</label><input id="cwd" autocomplete="off" spellcheck="false" placeholder="~/project"><button id="browse" class="secondary" type="button">Browse</button><span id="context-help">Choose the directory the agent will work in.</span></div>
     <div id="chat" role="log" aria-live="polite"><div class="welcome"><strong>What would you like to do?</strong>Choose a CLI, enter a prompt, and send it.</div></div>
     <form id="form">
       <textarea id="prompt" placeholder="Ask Codex or Claude… paste an image here" aria-label="Prompt"></textarea>
@@ -100,6 +112,8 @@
     </form>
   </main>
   </div>
+  <dialog id="directory-dialog" aria-labelledby="directory-title"><h2 id="directory-title">Choose a repository or directory</h2><input id="directory-path" aria-label="Directory to browse"><div class="directory-actions"><button id="directory-go" type="button">Open path</button><button id="directory-up" class="secondary" type="button">Up</button></div><div id="directory-error" role="status"></div><div id="directories"></div><div class="directory-actions"><button id="directory-select" type="button">Use this directory</button><button id="directory-cancel" class="secondary" type="button">Cancel</button></div></dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title"><h2 id="delete-title">Delete conversation?</h2><p id="delete-description"></p><p>This removes its saved chat history and attachments that other conversations do not use.</p><div id="delete-error" role="status"></div><div class="directory-actions"><button id="delete-confirm" type="button">Delete conversation</button><button id="delete-cancel" class="secondary" type="button">Cancel</button></div></dialog>
   <script src="/vendor/markdown-it.js"></script>
   <script>
     const markdown = window.markdownit({ html: false, linkify: true, breaks: true });
@@ -109,6 +123,55 @@
       tokens[index].attrSet('rel', 'noopener noreferrer');
       return renderLinkOpen(tokens, index, options, env, self);
     };
+    const cwdInput = document.querySelector('#cwd');
+    const browse = document.querySelector('#browse');
+    const directoryDialog = document.querySelector('#directory-dialog');
+    let browsedDirectory, directoryVisit = 0;
+    function updateContext() {
+      cwdInput.value = current.cwd || defaultWorkingDirectory || '';
+      cwdInput.readOnly = !!current.id;
+      cwdInput.disabled = !!controller || !!current.running;
+      browse.disabled = !!current.id || !!controller || !!current.running;
+      document.querySelector('#context-help').textContent = current.id
+        ? 'This chat uses the directory shown above. Start a new chat to choose another.'
+        : 'Choose the directory the agent will work in.';
+    }
+    async function browseDirectory(value) {
+      const visit = ++directoryVisit;
+      document.querySelector('#directory-select').disabled = true;
+      try {
+        const response = await fetch('/api/directories?path=' + encodeURIComponent(value), { headers: { 'X-UI-Token': token } });
+        const result = await response.json();
+        if (visit !== directoryVisit) return;
+        if (!response.ok) throw new Error(result.error);
+        browsedDirectory = result.cwd;
+        document.querySelector('#directory-path').value = result.cwd;
+        document.querySelector('#directory-error').textContent = '';
+        const up = document.querySelector('#directory-up');
+        up.disabled = !result.parent;
+        up.onclick = () => browseDirectory(result.parent);
+        document.querySelector('#directories').replaceChildren(...result.directories.map(directory => {
+          const button = document.createElement('button');
+          button.type = 'button'; button.className = 'secondary';
+          button.textContent = directory.name + (directory.repository ? ' · Git repository' : '');
+          button.onclick = () => browseDirectory(directory.path);
+          return button;
+        }));
+        document.querySelector('#directory-select').disabled = false;
+      } catch (error) {
+        if (visit === directoryVisit) document.querySelector('#directory-error').textContent = error.message;
+      }
+    }
+    browse.onclick = () => { directoryDialog.showModal(); void browseDirectory(cwdInput.value); };
+    document.querySelector('#directory-go').onclick = () => browseDirectory(document.querySelector('#directory-path').value);
+    document.querySelector('#directory-path').onkeydown = event => {
+      if (event.key === 'Enter') { event.preventDefault(); document.querySelector('#directory-go').click(); }
+    };
+    document.querySelector('#directory-select').onclick = () => {
+      current.cwd = browsedDirectory; updateContext(); directoryDialog.close();
+    };
+    document.querySelector('#directory-cancel').onclick = () => directoryDialog.close();
+    cwdInput.onchange = () => { if (!current.id) current.cwd = cwdInput.value.trim(); };
     const provider = document.querySelector('#provider');
     const model = document.querySelector('#model');
     const modelOptions = document.querySelector('#model-options');
@@ -319,6 +382,24 @@
       url.searchParams.delete('submit');
       history[replace ? 'replaceState' : 'pushState']({}, '', url);
     }
+    const deleteDialog = document.querySelector('#delete-dialog');
+    const deleteConfirm = document.querySelector('#delete-confirm');
+    let conversationToDelete = null;
+    document.querySelector('#delete-cancel').onclick = () => deleteDialog.close();
+    deleteConfirm.onclick = async () => {
+      const conversation = conversationToDelete;
+      if (!conversation) return;
+      deleteConfirm.disabled = true;
+      try {
+        const response = await fetch('/api/conversations/' + conversation.id, { method: 'DELETE', headers: { 'X-UI-Token': token } });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error);
+        deleteDialog.close();
+        if (current.id === conversation.id) newChat();
+        await refreshList();
+      } catch (error) { document.querySelector('#delete-error').textContent = error.message; }
+      finally { deleteConfirm.disabled = false; }
+    };
     async function refreshList() {
       const response = await fetch('/api/conversations', { headers: { 'X-UI-Token': token } });
       if (!response.ok) throw new Error('Could not load conversations');
@@ -345,7 +426,9 @@
         state.className = 'state ' + (conversation.status === 'Working' ? 'working' : conversation.status === 'Waiting for response' ? 'waiting' : 'ready');
         state.textContent = conversation.status || 'Ready';
         meta.append(state, document.createTextNode(` · ${conversation.provider === 'claude' ? 'Claude' : 'Codex'} · ${conversation.model || 'Default model'}`));
-        button.append(name, meta);
+        const repo = document.createElement('span');
+        repo.className = 'repo'; repo.textContent = conversation.cwd; repo.title = conversation.cwd;
+        button.append(name, meta, repo);
         button.onclick = () => loadConversation(conversation.id);
         const rename = document.createElement('button');
         rename.type = 'button';
@@ -365,12 +448,29 @@
             await refreshList();
           } catch (error) { status.textContent = error.message; }
         };
+        const remove = document.createElement('button');
+        remove.type = 'button'; remove.className = 'delete'; remove.textContent = 'Delete';
+        remove.setAttribute('aria-label', 'Delete ' + conversation.title);
+        remove.onclick = () => {
+          conversationToDelete = conversation;
+          document.querySelector('#delete-description').textContent = conversation.title || 'Untitled chat';
+          document.querySelector('#delete-error').textContent = '';
+          deleteDialog.showModal();
+        };
         row.append(button, rename);
+        if (conversation.status !== 'Ready') {
+          const halt = document.createElement('button');
+          halt.type = 'button'; halt.className = 'stop-run'; halt.textContent = 'Stop';
+          halt.setAttribute('aria-label', 'Stop ' + conversation.title);
+          halt.onclick = () => stopConversation(conversation.id);
+          row.append(halt);
+        }
+        row.append(remove);
         list.append(row);
       }
     }
     async function loadConversation(id, fromUrl = false) {
-      if (controller) controller.abort();
+      abandonTurn();
       pendingQuestion = null;
       clearQueue();
       const visit = ++navigation;
@@ -391,20 +491,24 @@
       render();
       if (!fromUrl) setUrl(id);
       else { const url = new URL(location.href); setSelectionParams(url); history.replaceState({}, '', url); }
-      status.textContent = conversation.running ? 'Running; reload when finished' : 'Ready';
+      updateContext();
+      stop.hidden = !conversation.running;
+      status.textContent = conversation.running ? 'Agent is running · Stop is available' : 'Ready';
       send.disabled = !!conversation.running;
       await refreshList();
     }
     function newChat(keepPrompt = false) {
-      if (controller) controller.abort();
+      abandonTurn();
       pendingQuestion = null;
       clearQueue();
       navigation++;
-      current = { id: null, provider: provider.value, model: model.value.trim(), cwd: defaultWorkingDirectory, messages: [] };
+      current = { id: null, provider: provider.value, model: model.value.trim(), cwd: current.cwd || defaultWorkingDirectory, messages: [] };
       clearAttachments();
       if (!keepPrompt) prompt.value = '';
       send.disabled = false;
       status.textContent = 'Ready';
+      stop.hidden = true;
+      updateContext();
       setUrl(null, false, keepPrompt);
       render();
       refreshList().catch(() => {});
@@ -415,7 +519,8 @@
       send.disabled = uploading;
       provider.disabled = value;
       model.disabled = value;
-      stop.hidden = !value;
+      stop.hidden = !value && !current.running;
+      updateContext();
       attach.disabled = !!pendingQuestion || uploading;
       status.textContent = value ? 'Starting…' : 'Ready';
       renderQueue();
@@ -427,7 +532,7 @@
       const id = new URLSearchParams(location.search).get('conversation');
       if (id) loadConversation(id, true).catch(error => { status.textContent = error.message; });
       else {
-        if (controller) controller.abort();
+        abandonTurn();
         pendingQuestion = null;
         navigation++;
         clearQueue();
@@ -437,18 +542,39 @@
         model.value = params.get('model') || '';
         refreshModelOptions();
         prompt.value = params.get('prompt') || '';
-        current = { id: null, provider: provider.value, model: model.value.trim(), cwd: defaultWorkingDirectory, messages: [] };
+        current = { id: null, provider: provider.value, model: model.value.trim(), cwd: current.cwd || defaultWorkingDirectory, messages: [] };
+        updateContext();
+        stop.hidden = true;
         render(); refreshList().catch(() => {});
       }
     };
-    stop.onclick = () => controller?.abort();
+    function abandonTurn() {
+      if (controller) { controller.abort(); controller = null; }
+      clearTimeout(workingTimer);
+      busy(false);
+    }
+    async function stopConversation(id) {
+      const streamingHere = current.id === id && !!controller;
+      try {
+        status.textContent = 'Stopping…';
+        const response = await fetch('/api/conversations/' + id + '/stop', { method: 'POST', headers: { 'X-UI-Token': token } });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error);
+        if (current.id === id && !streamingHere) {
+          await loadConversation(id, true);
+          status.textContent = 'Stopped';
+        }
+        await refreshList();
+      } catch (error) { status.textContent = error.message; }
+    }
+    stop.onclick = () => current.id ? stopConversation(current.id) : controller?.abort();
     prompt.onkeydown = (event) => {
       if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); document.querySelector('#form').requestSubmit(); }
     };
     form.onsubmit = (event) => {
       event.preventDefault();
       const value = prompt.value.trim() || (attachments.some(file => file.type === 'image') ? 'Describe this image.' : '');
-      if (!token || uploading) return;
+      if (!token || uploading || (current.running && !controller)) return;
       if (!value) { if (!controller) sendNextQueued(); return; }
       if (controller && pendingQuestion) {
         const pending = pendingQuestion;
@@ -483,9 +609,10 @@
       const selected = provider.value;
       const selectedModel = model.value.trim();
       if (current.provider !== selected || current.model !== selectedModel) {
-        current = { id: null, provider: selected, model: selectedModel, cwd: defaultWorkingDirectory, messages: [] };
+        current = { id: null, provider: selected, model: selectedModel, cwd: current.cwd || defaultWorkingDirectory, messages: [] };
         render();
       }
+      if (!current.id) current.cwd = cwdInput.value.trim();
       const conversation = current;
       if (chat.querySelector('.welcome')) chat.replaceChildren();
       conversation.messages.push({ kind: 'user', text: value, attachments: sentAttachments });
@@ -494,13 +621,14 @@
       conversation.messages.push(answer);
       let answerEl = bubble('assistant', '');
       answerEl.hidden = true;
-      controller = new AbortController();
+      const turnController = new AbortController();
+      controller = turnController;
       busy(true);
       scheduleWorking(answer, answerEl);
-      let turnSucceeded = false;
+      let turnSucceeded = false, turnStopped = false;
       try {
         const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/stream`, ['cli-web', token]);
-        controller.signal.addEventListener('abort', () => socket.close(), { once: true });
+        turnController.signal.addEventListener('abort', () => socket.close(), { once: true });
         await new Promise((resolve, reject) => {
           let finished = false;
           socket.onopen = () => socket.send(JSON.stringify({
@@ -509,8 +637,11 @@
           }));
           socket.onmessage = event => {
             const item = JSON.parse(event.data);
+            if (current !== conversation) return;
             if (item.type === 'session') {
+              conversation.cwd = item.cwd || conversation.cwd;
               if (!conversation.id) { conversation.id = item.id; setUrl(item.id); }
+              updateContext();
               refreshList().catch(() => {});
             }
             if (item.type === 'status' && !pendingQuestion) status.textContent = item.message;
@@ -553,7 +684,7 @@
               answerEl.hidden = false;
               answerEl.classList.add('error');
             }
-            if (item.type === 'done') { turnSucceeded = item.code === 0 && !answer.error; finished = true; resolve(); socket.close(); }
+            if (item.type === 'done') { turnStopped = !!item.stopped; turnSucceeded = item.code === 0 && !answer.error; finished = true; resolve(); socket.close(); }
             chat.scrollTop = chat.scrollHeight;
           };
           socket.onclose = () => { if (!finished) reject(new Error('Connection closed')); };
@@ -562,17 +693,21 @@
         if (!answer.text) { renderAnswer(answerEl, 'No text response.'); answerEl.hidden = false; }
         await refreshList().catch(() => {});
       } catch (error) {
-        answer.text += controller.signal.aborted ? 'Stopped.' : error.message;
+        if (current !== conversation) return;
+        answer.text += turnController.signal.aborted ? 'Stopped.' : error.message;
         renderAnswer(answerEl, answer.text);
         answerEl.hidden = false;
         answerEl.classList.add('error');
       } finally {
+        if (current !== conversation || controller !== turnController) return;
         clearTimeout(workingTimer);
-        const wasAborted = controller.signal.aborted;
+        const wasAborted = turnController.signal.aborted;
         pendingQuestion = null;
         prompt.placeholder = 'Ask Codex or Claude…';
         controller = null;
+        conversation.running = false;
         busy(false);
+        if (turnStopped) status.textContent = 'Stopped';
         if (turnSucceeded && !wasAborted && current === conversation && queuedMessages.length) sendNextQueued();
         else if (queuedMessages.length) status.textContent = `${queuedMessages.length} queued · paused`;
         prompt.focus();
@@ -582,6 +717,7 @@
       token = config.token;
       defaultWorkingDirectory = config.cwd;
       current.cwd = config.cwd;
+      updateContext();
       const params = new URLSearchParams(location.search);
       const cli = params.get('cli') || params.get('provider');
       if (['codex', 'claude'].includes(cli)) provider.value = cli;

@@ -76,23 +76,35 @@ process.stdin.on('end', () => {
   }
 });
 
-test('Given a workspace home, when the page loads, then chats default to that existing directory', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-web-cwd-'));
-  const originalHome = process.env.HOME;
-  const originalCwd = process.env.CLI_AGENT_CHAT_CWD;
-  process.env.HOME = dir;
-  process.env.CLI_AGENT_CHAT_CWD = path.join(dir, 'missing-repo');
-  const server = createServer({ sessionsDir: dir });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+test('Given a configured repository, when browsing context, then paths are validated inside the home', async () => {
+  const dir = fs.mkdtempSync(path.join(testHome, 'context-'));
+  const repo = path.join(dir, 'dummy-repo');
+  fs.mkdirSync(repo); fs.writeFileSync(path.join(repo, '.git'), 'gitdir: dummy-worktree');
+  fs.symlinkSync(os.tmpdir(), path.join(dir, 'outside'));
+  const original = process.env.CLI_AGENT_CHAT_CWD;
+  process.env.CLI_AGENT_CHAT_CWD = repo;
+  let server;
   try {
-    const config = await (await fetch(`http://127.0.0.1:${server.address().port}/api/config`)).json();
-    assert.equal(config.cwd, fs.realpathSync(dir));
+    server = createServer({ sessionsDir: path.join(dir, '.sessions') });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const config = await (await fetch(url + '/api/config')).json();
+    assert.equal(config.cwd, fs.realpathSync(repo));
+    const headers = { 'X-UI-Token': config.token };
+    assert.equal((await fetch(url + '/api/directories')).status, 403);
+    const listing = await (await fetch(url + '/api/directories?path=' + encodeURIComponent(dir), { headers })).json();
+    assert.deepEqual(listing.directories, [{ name: 'dummy-repo', path: fs.realpathSync(repo), repository: true }]);
+    for (const value of [path.join(dir, 'missing'), path.join(dir, 'outside'), '..']) {
+      assert.equal((await fetch(url + '/api/directories?path=' + encodeURIComponent(value), { headers })).status, 400);
+    }
+    const home = await (await fetch(url + '/api/directories?path=~', { headers })).json();
+    assert.equal(home.cwd, fs.realpathSync(testHome)); assert.equal(home.parent, null);
+    process.env.CLI_AGENT_CHAT_CWD = path.join(dir, 'missing');
+    assert.throws(() => createServer({ sessionsDir: path.join(dir, '.other') }), /ENOENT/);
   } finally {
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
-    if (originalCwd === undefined) delete process.env.CLI_AGENT_CHAT_CWD;
-    else process.env.CLI_AGENT_CHAT_CWD = originalCwd;
-    await new Promise(resolve => server.close(resolve));
+    if (original === undefined) delete process.env.CLI_AGENT_CHAT_CWD;
+    else process.env.CLI_AGENT_CHAT_CWD = original;
+    if (server) await new Promise(resolve => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -350,6 +362,18 @@ process.stdin.on('end', () => {
     const saved = await (await fetch(url + '/api/conversations/' + id, { headers: { 'X-UI-Token': token } })).json();
     assert.equal(saved.messages[0].text, 'Read it');
     assert.deepEqual(saved.messages[0].attachments, [{ id: attachment.id, name: 'notes.txt', type: 'text' }]);
+    const sharedRun = await fetch(url + '/api/run', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-UI-Token': token },
+      body: JSON.stringify({ provider: 'codex', cwd: project, prompt: 'Read shared file', attachments: [attachment.id] })
+    });
+    const sharedEvents = (await sharedRun.text()).trim().split('\n').map(JSON.parse);
+    const sharedId = sharedEvents.find(event => event.type === 'session').id;
+    const deleteHeaders = { 'X-UI-Token': token };
+    assert.equal((await fetch(url + '/api/conversations/' + id, { method: 'DELETE', headers: deleteHeaders })).status, 200);
+    const attachmentDir = path.join(dir, 'sessions', 'attachments', attachment.id);
+    assert.equal(fs.existsSync(attachmentDir), true, 'another conversation still uses the attachment');
+    assert.equal((await fetch(url + '/api/conversations/' + sharedId, { method: 'DELETE', headers: deleteHeaders })).status, 200);
+    assert.equal(fs.existsSync(attachmentDir), false, 'the last conversation deletion removes its attachment');
   } finally {
     await new Promise(resolve => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -412,6 +436,93 @@ process.stdin.on('end', () => {
       assert.deepEqual(saved.messages[0].attachments, [{ id: attachment.id, name: 'screenshot.png', type: 'image' }]);
     }
   } finally {
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Given a running agent, another connection can stop it and its children, then delete its saved history', { timeout: 15000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(testHome, 'lifecycle-'));
+  const bin = path.join(dir, 'dummy-agent');
+  const sessionsDir = path.join(dir, '.sessions');
+  const childPidFile = path.join(dir, 'child.pid');
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+process.stdin.resume();
+process.on('SIGTERM', () => {});
+process.stdin.on('end', () => {
+  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'inherit' });
+  fs.writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'dummy-thread' }));
+  if (process.argv.includes('-p')) console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: process.cwd() }] } }));
+  else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: process.cwd() } }));
+  setInterval(() => {}, 1000);
+});`);
+  fs.chmodSync(bin, 0o755);
+  let server = createServer({ codexBin: bin, claudeBin: bin, sessionsDir });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  let url = `http://127.0.0.1:${server.address().port}`;
+  let socket, runId;
+  try {
+    let { token } = await (await fetch(url + '/api/config')).json();
+    let headers = { 'X-UI-Token': token };
+    const uploaded = await (await fetch(url + '/api/attachments', {
+      method: 'POST', headers: { ...headers, 'X-File-Name': 'dummy.txt' }, body: 'dummy contents'
+    })).json();
+    for (const provider of ['codex', 'claude']) {
+      const events = [];
+      let resolveDone;
+      const done = new Promise(resolve => { resolveDone = resolve; });
+      await new Promise((resolve, reject) => {
+        socket = new WebSocket(url.replace('http:', 'ws:') + '/api/stream', ['cli-web', token], { origin: url });
+        socket.on('open', () => socket.send(JSON.stringify({ type: 'run', provider, cwd: dir, prompt: 'dummy', attachments: [uploaded.id] })));
+        socket.on('error', reject);
+        socket.on('message', data => {
+          const event = JSON.parse(data); events.push(event);
+          if (event.type === 'session') runId = event.id;
+          if (event.type === 'text') resolve();
+          if (event.type === 'done') resolveDone(event);
+        });
+      });
+      const childPid = Number(fs.readFileSync(childPidFile, 'utf8'));
+      const conversationUrl = url + '/api/conversations/' + runId;
+      const opened = await (await fetch(conversationUrl, { headers })).json();
+      assert.equal(opened.running, true);
+      assert.equal(opened.cwd, fs.realpathSync(dir));
+      assert.equal((await fetch(conversationUrl, { method: 'DELETE', headers })).status, 409);
+      assert.equal((await fetch(conversationUrl + '/stop', { method: 'POST' })).status, 403);
+      assert.equal((await fetch(conversationUrl + '/stop', { method: 'POST', headers: { ...headers, Origin: 'https://other.example' } })).status, 403);
+      const stopped = await fetch(conversationUrl + '/stop', { method: 'POST', headers });
+      assert.equal(stopped.status, 200);
+      assert.equal((await done).code, 130);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
+      const saved = await (await fetch(conversationUrl, { headers })).json();
+      assert.equal(saved.running, false);
+      assert.match(saved.messages.at(-1).text, /Stopped\./);
+      assert.equal((await fetch(conversationUrl, { method: 'DELETE' })).status, 403);
+      assert.equal((await fetch(conversationUrl, { method: 'DELETE', headers })).status, 200);
+      assert.equal((await fetch(conversationUrl, { headers })).status, 404);
+      assert.equal(fs.existsSync(path.join(sessionsDir, runId + '.json')), false);
+      assert.equal(fs.existsSync(path.join(sessionsDir, 'attachments', uploaded.id)), false);
+      // Upload a fresh file for the other provider after deletion removed the first.
+      if (provider === 'codex') Object.assign(uploaded, await (await fetch(url + '/api/attachments', {
+        method: 'POST', headers: { ...headers, 'X-File-Name': 'dummy.txt' }, body: 'dummy contents'
+      })).json());
+    }
+    await new Promise(resolve => server.close(resolve));
+    server = createServer({ codexBin: bin, sessionsDir });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    url = `http://127.0.0.1:${server.address().port}`;
+    ({ token } = await (await fetch(url + '/api/config')).json());
+    assert.deepEqual(await (await fetch(url + '/api/conversations', { headers: { 'X-UI-Token': token } })).json(), []);
+  } finally {
+    socket?.close();
+    if (runId) {
+      const { token } = await (await fetch(url + '/api/config')).json();
+      await fetch(url + '/api/conversations/' + runId + '/stop', { method: 'POST', headers: { 'X-UI-Token': token } });
+    }
     await new Promise(resolve => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
   }

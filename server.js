@@ -23,7 +23,17 @@ function createServer(options = {}) {
   const activeRuns = new Map();
   const pendingQuestions = new Map();
   const home = fs.realpathSync(require('node:os').homedir());
-  const defaultCwd = home;
+  function resolveDirectory(value) {
+    if (typeof value !== 'string' || value.length > 1024) throw new Error('Invalid directory');
+    const expanded = value === '~' ? home : value.startsWith('~/') ? path.join(home, value.slice(2)) : value;
+    if (!path.isAbsolute(expanded)) throw new Error('Use an absolute path');
+    const cwd = fs.realpathSync(expanded);
+    if ((cwd !== home && !cwd.startsWith(home + path.sep)) || !fs.statSync(cwd).isDirectory()) {
+      throw new Error('Directory is outside the workspace home');
+    }
+    return cwd;
+  }
+  const defaultCwd = resolveDirectory(options.defaultCwd || process.env.CLI_AGENT_CHAT_CWD || home);
   const sessionsDir = options.sessionsDir || path.join(__dirname, '.sessions');
   fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   const attachmentsDir = path.join(sessionsDir, 'attachments');
@@ -63,7 +73,7 @@ function createServer(options = {}) {
         const id = name.slice(0, -5);
         const session = getSession(id);
         return session && {
-          id, provider: session.provider, model: session.model || '', title: session.title,
+          id, provider: session.provider, model: session.model || '', title: session.title, cwd: session.cwd,
           status: session.running
             ? ([...pendingQuestions.values()].some(question => question.session === id) ? 'Waiting for response' : 'Working')
             : 'Ready',
@@ -262,9 +272,7 @@ function createServer(options = {}) {
 
     let cwd;
     try {
-      cwd = fs.realpathSync(input.cwd);
-      if (cwd !== home && !cwd.startsWith(home + path.sep)) throw new Error();
-      if (!fs.statSync(cwd).isDirectory()) throw new Error();
+      cwd = resolveDirectory(input.cwd);
     } catch { return json(res, 400, { error: `Choose a directory under ${home}` }); }
 
     const previous = input.session ? getSession(input.session) : undefined;
@@ -310,7 +318,7 @@ function createServer(options = {}) {
 
     const env = { ...process.env };
     let child;
-    try { child = spawn(bins[input.provider], args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }); }
+    try { child = spawn(bins[input.provider], args, { cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch {
       fs.rmSync(mcpSettingsPath, { force: true });
       if (input.provider === 'claude') fs.rmSync(mcpConfigPath, { force: true });
@@ -341,7 +349,28 @@ function createServer(options = {}) {
       answer.error = true;
       send({ type: 'error', message });
     };
-    const runState = { send, session, answer, addQuestion(display) {
+    let stopped = false;
+    let killTimer;
+    let finishRun;
+    const completion = new Promise(resolve => { finishRun = resolve; });
+    const signalRun = signal => {
+      try {
+        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    };
+    const stopRun = () => {
+      if (!stopped) {
+        stopped = true;
+        cancelQuestions(handle);
+        sendStatus('Stopping…');
+        signalRun('SIGTERM');
+        killTimer = setTimeout(() => signalRun('SIGKILL'), 2000);
+        killTimer.unref();
+      }
+      return completion;
+    };
+    const runState = { send, session, answer, stop: stopRun, addQuestion(display) {
       if (answer.text) {
         session.messages.push({ kind: 'assistant', text: display });
         answer = { kind: 'assistant', text: '' };
@@ -352,7 +381,7 @@ function createServer(options = {}) {
       }
     } };
     activeRuns.set(handle, runState);
-    send({ type: 'session', id: handle });
+    send({ type: 'session', id: handle, cwd });
     sendStatus('Waiting for response…');
     const attachmentPrompt = attachments.length
       ? `\n\nAttached files (read text files and use image viewing tools for images when relevant):\n${attachments.map(file => `${file.name} (${file.type}): ${file.path}`).join('\n')}`
@@ -435,23 +464,67 @@ function createServer(options = {}) {
     child.on('error', (error) => sendError(error.code === 'ENOENT' ? `${input.provider} CLI is not installed` : 'CLI failed to start'));
     child.on('close', (code) => {
       processLine(stdout);
+      clearTimeout(killTimer);
+      if (stopped) signalRun('SIGKILL');
       session.running = null;
       activeRuns.delete(handle);
       cancelQuestions(handle);
       if (input.provider === 'claude') fs.rmSync(mcpConfigPath, { force: true });
       fs.rmSync(mcpSettingsPath, { force: true });
-      if (code !== 0) sendError(stderr.trim() || `${input.provider} exited with code ${code}`);
+      if (stopped) sendError('Stopped.');
+      else if (code !== 0) sendError(stderr.trim() || `${input.provider} exited with code ${code}`);
       if (!answer.text) answer.text = 'No text response.';
       saveSession(handle, session);
-      send({ type: 'done', code });
+      send({ type: 'done', code: stopped ? 130 : code, stopped });
       res.end();
+      finishRun();
     });
     res.on('close', () => {
       if (session.running && !res.writableEnded) {
-        cancelQuestions(handle);
-        child.kill('SIGTERM');
+        void stopRun();
       }
     });
+  }
+
+  async function stopConversation(req, res, id) {
+    if (!authorized(req)) return json(res, 403, { error: 'Forbidden' });
+    if (!getSession(id)) return json(res, 404, { error: 'Conversation not found' });
+    await activeRuns.get(id)?.stop();
+    json(res, 200, { id, stopped: true });
+  }
+
+  function deleteConversation(req, res, id) {
+    if (!authorized(req)) return json(res, 403, { error: 'Forbidden' });
+    const session = getSession(id);
+    if (!session) return json(res, 404, { error: 'Conversation not found' });
+    if (session.running) return json(res, 409, { error: 'Stop the agent before deleting this conversation' });
+    const attached = new Set(session.messages.flatMap(message => (message.attachments || []).map(file => file.id)));
+    const shared = new Set(listSessions().filter(item => item.id !== id).flatMap(item =>
+      getSession(item.id).messages.flatMap(message => (message.attachments || []).map(file => file.id))));
+    fs.rmSync(path.join(sessionsDir, id + '.json'), { force: true });
+    sessions.delete(id);
+    for (const attachment of attached) {
+      if (typeof attachment === 'string' && isId(attachment) && !shared.has(attachment)) {
+        fs.rmSync(path.join(attachmentsDir, attachment), { recursive: true, force: true });
+      }
+    }
+    json(res, 200, { id, deleted: true });
+  }
+
+  function browseDirectories(req, res) {
+    if (!authorized(req)) return json(res, 403, { error: 'Forbidden' });
+    try {
+      const cwd = resolveDirectory(new URL(req.url, 'http://localhost').searchParams.get('path') || defaultCwd);
+      const directories = fs.readdirSync(cwd, { withFileTypes: true })
+        .filter(entry => !entry.name.startsWith('.') && (entry.isDirectory() || entry.isSymbolicLink()))
+        .flatMap(entry => {
+          try {
+            const directory = resolveDirectory(path.join(cwd, entry.name));
+            return [{ name: entry.name, path: directory, repository: fs.existsSync(path.join(directory, '.git')) }];
+          } catch { return []; }
+        }).sort((a, b) => a.name.localeCompare(b.name));
+      json(res, 200, { cwd, parent: cwd === home ? null : path.dirname(cwd), directories });
+    } catch { json(res, 400, { error: `Choose an existing directory under ${home}` }); }
   }
 
   const server = http.createServer((req, res) => {
@@ -473,6 +546,12 @@ function createServer(options = {}) {
       return res.end(PAGE);
     }
     if (req.method === 'GET' && pathname === '/api/config') return json(res, 200, { token, home, cwd: defaultCwd });
+    if (req.method === 'GET' && pathname === '/api/directories') return browseDirectories(req, res);
+    const stopMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/stop$/);
+    if (req.method === 'POST' && stopMatch) return void stopConversation(req, res, stopMatch[1]);
+    if (req.method === 'DELETE' && pathname.startsWith('/api/conversations/')) {
+      return deleteConversation(req, res, pathname.slice('/api/conversations/'.length));
+    }
     if (req.method === 'GET' && pathname === '/api/conversations') {
       if (!authorized(req)) return json(res, 403, { error: 'Forbidden' });
       return json(res, 200, listSessions());

@@ -21,7 +21,25 @@ npm start
 ```
 
 Open <http://localhost:3000>. To change the port, use `PORT=38182 npm start`.
-New conversations start in your home directory. Conversation data and attachments
+Choose **Repository / directory** before sending a new chat: enter a path under
+your home directory, or use **Browse** to navigate folders and Git repositories.
+The directory is shown above the chat and in the conversation list. Existing chats
+keep their original directory; use **New chat** to switch repositories.
+New conversations default to your home directory. Set `CLI_AGENT_CHAT_CWD` to an
+existing directory under your home to override that default; an invalid override
+prevents startup. `~` and `~/...` paths are supported.
+
+Use **Stop** in the chat or conversation list to stop a running CLI, including
+from a reopened chat. Stop terminates the CLI process group and escalates to a
+forced stop after two seconds if needed. Stopped turns keep their partial response
+and pause queued prompts. Stop cannot undo changes or external work already done.
+
+Use **Delete** beside a conversation to remove its saved app history and uploaded
+attachments that no other conversation uses. Stop a running agent before deleting.
+Deletion removes the conversation from this app; the provider CLI may retain its
+own separate history.
+
+Conversation data and attachments
 are saved in `.sessions/` beside the server; this directory is excluded from Git.
 
 The server listens on loopback. Anyone who can access the app can run the agent
